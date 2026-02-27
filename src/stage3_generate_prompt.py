@@ -1,6 +1,7 @@
 import yaml
 import torch
 from pathlib import Path
+from collections import defaultdict
 import argparse
 from tqdm import tqdm
 import logging
@@ -135,25 +136,13 @@ def _extract_action(
     model,
     processor,
     desc: str,
-    is_overall: bool = False,
 ) -> str:
-    """Extract only the action/pose/interaction from an English description,
+    """Extract only the action/pose from an English individual description,
     removing all subject identity nouns (bear, man, person, etc.).
 
     Returns a short Chinese phrase describing ONLY the action.
     """
-    if is_overall:
-        prompt_text = f"""以下是一段英文場景描述："{desc}"
-
-請只提取「動作和互動方式」，用繁體中文重寫。
-- 移除所有主體名稱（如 bear, man, person, dog 等），用「角色」代替
-- 只保留：動作、姿態、互動關係、空間位置
-- 例如："two bears are fighting on a wet road" → "兩個角色在濕滑的路上互相搏鬥"
-- 例如："a man is speaking while another person stands nearby" → "一個角色正在說話，另一個角色站在旁邊"
-
-直接輸出一句繁體中文，不加解釋。"""
-    else:
-        prompt_text = f"""以下是一段英文個體描述："{desc}"
+    prompt_text = f"""以下是一段英文個體描述："{desc}"
 
 請只提取「動作和姿態」，用繁體中文重寫。
 - 移除主體名稱（如 bear, man, person, dog 等），用「該角色」代替
@@ -171,6 +160,129 @@ def _extract_action(
         repetition_penalty=1.05,
     )
     return raw.split("\n")[0].strip().strip("「」『』\"'")
+
+
+def _extract_body_profile(
+    model,
+    processor,
+    sam3_prompt: str,
+    sample_desc: str,
+    overall_desc: str,
+) -> str:
+    """Ask the model to describe the physical silhouette constraints of the original object.
+
+    This profile is then used to constrain replacement concept generation,
+    ensuring the replacement fits the same video mask shape.
+    The overall scene description provides size context relative to other objects.
+    """
+    prompt_text = f"""原始物體類別：{sam3_prompt}
+個體描述：{sample_desc}
+場景描述（用於判斷相對大小）：{overall_desc}
+
+這個物體將用於影片遮罩編輯，替換後的物體必須能夠吻合原始遮罩的輪廓。
+請描述這個物體的關鍵體型特徵，讓替換物能匹配相同的遮罩形狀：
+- 身體輪廓形狀（如：鳥形、四足獸形、人形、魚形等）
+- 肢體結構（如：雙足、四足、有翅膀、有鰭等）
+- 具體的體型大小（如：約30公分長的小型動物、約60公分高的中型鳥類）
+- 移動方式（如：行走、游泳、飛行等）
+
+直接輸出一段繁體中文體型描述（20-50字），不加解釋。"""
+
+    raw = _run_inference(
+        model, processor, None, prompt_text,
+        max_new_tokens=80, min_new_tokens=5,
+        do_sample=False, temperature=0.1, top_p=0.9,
+        repetition_penalty=1.05,
+    )
+    return raw.split("\n")[0].strip().strip("「」『』\"'")
+
+
+def _generate_group_concept(
+    model,
+    processor,
+    sam3_prompt: str,
+    body_profile: str,
+    sample_desc: str,
+    already_decided_groups: list[str],
+) -> str:
+    """Propose ONE replacement species/type for a group sharing the same sam3_prompt.
+
+    The body_profile constrains the replacement to fit the original mask silhouette.
+    already_decided_groups prevents collision with concepts chosen for other groups.
+    """
+    already_text = ""
+    if already_decided_groups:
+        already_text = f"\n（其他角色已選用：{', '.join(already_decided_groups)}。請選擇不同的。）"
+
+    prompt_text = f"""原始物體：{sam3_prompt}（{sample_desc}）
+體型輪廓限制：{body_profile}
+
+請提出一個替換物種/類別，用於影片遮罩編輯。要求：
+- 必須與原始物體不同（不能是同義詞或翻譯）
+- 體型輪廓必須與上述描述吻合，才能匹配原始遮罩形狀
+- 是真實存在的生物或角色（不可選虛構非實體）
+- 人替換為不同風格/時代/文化的人，動物替換為體型輪廓相近的其他動物{already_text}
+
+直接輸出一個繁體中文名詞（2-8字），不要加任何解釋。"""
+
+    raw = _run_inference(
+        model, processor, None, prompt_text,
+        max_new_tokens=20, min_new_tokens=2,
+        do_sample=True, temperature=0.7, top_p=0.9,
+        repetition_penalty=1.05,
+    )
+    concept = raw.split("\n")[0].strip().lstrip("-•* ").strip("「」『』\"'")
+    return concept if concept else None
+
+
+def _generate_variations(
+    model,
+    processor,
+    base_concept: str,
+    count: int,
+    sample_descs: list[str],
+) -> list[str]:
+    """Generate visually distinct variants of the same base species/type.
+
+    For groups with multiple members (e.g., 4 geese → 4 swans),
+    each variant differs in color, pattern, or markings but keeps the same species.
+
+    The model outputs only distinguishing adjectives/descriptors, which are then
+    programmatically combined with the base concept to guarantee the species stays
+    the same (e.g., "白色" + "天鵝" → "白色的天鵝").
+    """
+    descs_ref = "\n".join(f"- {d}" for d in sample_descs[:count])
+
+    prompt_text = f"""基礎物種/類別：{base_concept}
+原始個體的描述（僅供參考各個體的差異性）：
+{descs_ref}
+
+請為 {count} 個「{base_concept}」生成外觀差異描述詞。
+- 每個描述詞用來區分同一物種（{base_concept}）的不同個體
+- 只輸出顏色、花紋、斑點、毛色等外觀修飾詞
+- 例如：如果基礎物種是「天鵝」，輸出「純白色」「黑色」「灰色斑點」「金色冠羽」
+
+請逐行輸出 {count} 個修飾詞，每行一個，不加編號、不加解釋，不要包含物種名稱。"""
+
+    raw = _run_inference(
+        model, processor, None, prompt_text,
+        max_new_tokens=60, min_new_tokens=3,
+        do_sample=True, temperature=0.7, top_p=0.9,
+        repetition_penalty=1.05,
+    )
+
+    lines = [
+        ln.strip().lstrip("-•*0123456789.） ").strip("「」『』\"'")
+        for ln in raw.strip().split("\n") if ln.strip()
+    ]
+    # Pad if model didn't produce enough lines
+    fallback_adjs = ["深色", "淺色", "花紋", "斑點"]
+    while len(lines) < count:
+        lines.append(fallback_adjs[len(lines) % len(fallback_adjs)])
+    lines = lines[:count]
+
+    # Combine adjective + base concept to guarantee same species
+    return [f"{adj}的{base_concept}" if base_concept not in adj else adj for adj in lines]
 
 
 def _generate_single_edit_concept(
@@ -240,8 +352,14 @@ def generate_edit_plan(
     model,
     processor,
     desc_dict: dict[str, str],
+    sam3_prompts: dict[str, str],
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Generate a creative edit concept for every target, one at a time.
+    """Generate body-shape-aware edit concepts using a group-based flow.
+
+    Segments sharing the same sam3_prompt are grouped together: one replacement
+    species is chosen per group (constrained by an extracted body profile), then
+    visual variations are generated for each member within the group.
+
     Also extracts subject-free action descriptions for each target and overall.
 
     Returns (edit_plan, actions) where actions maps keys to Chinese action phrases
@@ -252,38 +370,112 @@ def generate_edit_plan(
 
     plan: dict[str, str] = {}
     actions: dict[str, str] = {}
-    decided_concepts: list[str] = []
 
-    # Extract subject-free actions for each target and overall
+    # ------------------------------------------------------------------
+    # Step A: Extract subject-free actions (unchanged)
+    # ------------------------------------------------------------------
     for target_key in target_keys:
         target_desc = desc_dict.get(target_key, "")
-        action = _extract_action(model, processor, target_desc, is_overall=False)
+        action = _extract_action(model, processor, target_desc)
         actions[target_key] = action
         logging.info("  Action [%s]: %s", target_key, action)
 
     overall_desc = desc_dict.get("overall", "")
-    if overall_desc:
-        overall_action = _extract_action(model, processor, overall_desc, is_overall=True)
-        actions["overall"] = overall_action
-        logging.info("  Action [overall]: %s", overall_action)
+    # NOTE: We intentionally do NOT extract action from overall_desc.
+    # The overall description contains original character names and environment
+    # (e.g., "a dog chasing geese on grass") which leak into downstream prompts.
+    # Instead, scene_overview and target_prompt construct interaction context
+    # from per-target actions + new character names, which are clean.
 
-    # Generate edit concepts per target
-    for target_key in target_keys:
-        target_desc = desc_dict.get(target_key, "")
-        concept = _generate_single_edit_concept(
-            model, processor, target_desc, decided_concepts,
-        )
-        if concept:
-            plan[target_key] = concept
-            decided_concepts.append(concept)
-            logging.info("  Edit plan [%s]: %s", target_key, concept)
+    # ------------------------------------------------------------------
+    # Step B: Group target_keys by sam3_prompt
+    # ------------------------------------------------------------------
+    groups: dict[str, list[str]] = defaultdict(list)
+    for key in target_keys:
+        cat = sam3_prompts.get(key, key)
+        groups[cat].append(key)
+
+    logging.info("  Groups: %s",
+                 " | ".join(f"{cat}: [{', '.join(keys)}]" for cat, keys in groups.items()))
+
+    # ------------------------------------------------------------------
+    # Step C: For each group — body profile → concept → variations
+    #
+    # Two strategies depending on whether members have similar descriptions:
+    #   Homogeneous (e.g., 4 geese all "a goose walking"):
+    #     → One shared concept + visual variations (color/pattern)
+    #   Diverse (e.g., 2 people with different descriptions):
+    #     → Independent concept per member, body profile as constraint
+    # ------------------------------------------------------------------
+    decided_group_concepts: list[str] = []
+
+    for cat, keys in groups.items():
+        sample_desc = desc_dict.get(keys[0], "")
+
+        # C1: Extract body profile (one call per unique category)
+        body_profile = _extract_body_profile(model, processor, cat, sample_desc, overall_desc)
+        logging.info("  Body profile [%s]: %s", cat, body_profile)
+
+        if len(keys) == 1:
+            # Single member — just generate one concept
+            concept = _generate_group_concept(
+                model, processor, cat, body_profile, sample_desc,
+                decided_group_concepts,
+            )
+            if not concept:
+                concept = "具有獨特辨識度的全新外觀角色"
+                logging.warning("  Concept [%s]: empty — using fallback.", keys[0])
+            else:
+                logging.info("  Concept [%s]: %s", keys[0], concept)
+            plan[keys[0]] = concept
+            decided_group_concepts.append(concept)
         else:
-            fallback = "具有獨特辨識度的全新外觀角色"
-            plan[target_key] = fallback
-            decided_concepts.append(fallback)
-            logging.warning("  Edit plan [%s]: empty — using fallback.", target_key)
+            # Multi-member group: check if descriptions are similar or diverse
+            descs_in_group = [desc_dict.get(k, "") for k in keys]
+            unique_descs = set(descs_in_group)
+            is_homogeneous = len(unique_descs) == 1
 
-    bg_concept = _generate_bg_concept(model, processor, bg_desc, decided_concepts)
+            if is_homogeneous:
+                # Homogeneous: one shared concept + visual variations
+                logging.info("  Group [%s]: homogeneous (%d members) — shared concept + variations", cat, len(keys))
+                concept = _generate_group_concept(
+                    model, processor, cat, body_profile, sample_desc,
+                    decided_group_concepts,
+                )
+                if not concept:
+                    concept = "具有獨特辨識度的全新外觀角色"
+                    logging.warning("  Group concept [%s]: empty — using fallback.", cat)
+                else:
+                    logging.info("  Group concept [%s]: %s", cat, concept)
+                decided_group_concepts.append(concept)
+
+                variations = _generate_variations(
+                    model, processor, concept, len(keys), descs_in_group,
+                )
+                for key, variant in zip(keys, variations):
+                    plan[key] = variant
+                    logging.info("  Variation [%s]: %s", key, variant)
+            else:
+                # Diverse: independent concept per member (original style)
+                logging.info("  Group [%s]: diverse (%d members) — independent concepts", cat, len(keys))
+                for key in keys:
+                    member_desc = desc_dict.get(key, "")
+                    concept = _generate_single_edit_concept(
+                        model, processor, member_desc, decided_group_concepts,
+                    )
+                    if not concept:
+                        concept = "具有獨特辨識度的全新外觀角色"
+                        logging.warning("  Concept [%s]: empty — using fallback.", key)
+                    else:
+                        logging.info("  Concept [%s]: %s", key, concept)
+                    plan[key] = concept
+                    decided_group_concepts.append(concept)
+
+    # ------------------------------------------------------------------
+    # Step D: Background concept (unchanged)
+    # ------------------------------------------------------------------
+    all_concepts = list(dict.fromkeys(plan[k] for k in target_keys))
+    bg_concept = _generate_bg_concept(model, processor, bg_desc, all_concepts)
     if bg_concept:
         plan["background"] = bg_concept
         logging.info("  Edit plan [background]: %s", bg_concept)
@@ -304,14 +496,13 @@ def generate_scene_overview(
     target_keys: list[str],
     actions: dict[str, str],
     edit_plan: dict[str, str],
-    overall_action: str,
 ) -> str:
     """Generate the [A] section: edited scene overview.
 
-    Only receives character names + actions (not full [B][C] text) to prevent
-    the model from regurgitating appearance details that belong in [B][C].
+    Only receives NEW character names + clean per-target actions to prevent
+    any original scene info from leaking into the overview.
     """
-    # Only pass character name + action — no appearance details
+    # Only pass NEW character name + clean action — no old scene info
     chars_summary = "\n".join(
         f"- {edit_plan[k]}：{actions.get(k, '')}" for k in target_keys
     )
@@ -322,7 +513,6 @@ def generate_scene_overview(
 場景中的角色和動作：
 {chars_summary}
 場景環境：{bg_edit}
-場景的互動方式（必須保留）：{overall_action}
 
 請撰寫一段場景總覽（30-60字）：
 - 使用上面列出的角色名稱
@@ -352,9 +542,9 @@ def generate_target_prompt(
     model,
     processor,
     target_action: str,
-    overall_action: str,
     replacement_concept: str,
     other_concepts: list[str],
+    other_actions: list[str],
     bg_concept: str,
 ) -> str:
     """Generate a detailed 繁體中文 editing prompt for ONE specific target.
@@ -363,13 +553,19 @@ def generate_target_prompt(
     (with original subject names already removed) to avoid the model fixating on
     original subjects like "bear" or "man".
     """
-    others_line = f"\n場景中的其他角色：{', '.join(other_concepts)}" if other_concepts else ""
+    if other_concepts:
+        others_desc = "、".join(
+            f"{c}（{a}）" if a else c
+            for c, a in zip(other_concepts, other_actions)
+        )
+        others_line = f"\n場景中的其他角色：{others_desc}"
+    else:
+        others_line = ""
 
     prompt_text = f"""請使用「繁體中文」撰寫一段角色描述。
 
 你要描述的角色是：{replacement_concept}
-這個角色必須執行的動作（不可更改）：{target_action}
-場景整體互動（不可更改）：{overall_action}{others_line}
+這個角色必須執行的動作（不可更改）：{target_action}{others_line}
 場景環境：{bg_concept}
 
 請以「{replacement_concept}」為主體，撰寫一段詳細描述（120-200字）：
@@ -487,13 +683,25 @@ def process_video_folder(folder_path: Path, model, processor):
         return
 
     # ------------------------------------------------------------------
+    # Load sam3_prompt per segment from config.yaml
+    # ------------------------------------------------------------------
+    sam3_prompts: dict[str, str] = {}
+    config_path = folder_path / "config.yaml"
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            config_data = yaml.safe_load(f)
+        for seg in config_data.get("segments", []):
+            name = seg.get("name", "")
+            prompt = seg.get("sam3_prompt", "")
+            if name and name != "background" and prompt:
+                sam3_prompts[name] = prompt
+
+    # ------------------------------------------------------------------
     # Phase 1: Generate edit plan + extract subject-free actions
     # ------------------------------------------------------------------
-    edit_plan, actions = generate_edit_plan(model, processor, desc_dict)
+    edit_plan, actions = generate_edit_plan(model, processor, desc_dict, sam3_prompts)
     logging.info("[%s] Edit plan: %s", folder_path.name,
                  "；".join(f"{k} → {v}" for k, v in edit_plan.items()))
-
-    overall_action = actions.get("overall", "")
 
     # ------------------------------------------------------------------
     # Phase 2a: Generate detailed prompts per target [B][C] (pure text)
@@ -508,14 +716,17 @@ def process_video_folder(folder_path: Path, model, processor):
             other_concepts = [
                 edit_plan[k] for k in target_keys if k != target_key and k in edit_plan
             ]
+            other_actions = [
+                actions.get(k, "") for k in target_keys if k != target_key and k in edit_plan
+            ]
 
             generated = generate_target_prompt(
                 model=model,
                 processor=processor,
                 target_action=target_action,
-                overall_action=overall_action,
                 replacement_concept=replacement_concept,
                 other_concepts=other_concepts,
+                other_actions=other_actions,
                 bg_concept=bg_concept,
             )
             target_prompts[target_key] = generated
@@ -526,7 +737,7 @@ def process_video_folder(folder_path: Path, model, processor):
         # ------------------------------------------------------------------
         scene_overview = generate_scene_overview(
             model, processor,
-            target_keys, actions, edit_plan, overall_action,
+            target_keys, actions, edit_plan,
         )
         logging.info("[%s] Scene overview generated (%d chars).", folder_path.name, len(scene_overview))
 

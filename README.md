@@ -90,23 +90,35 @@ Design constraints:
 
 Model: Qwen2-VL-7B-Instruct (text-only mode)
 
-Generates creative editing prompts in 繁體中文 through a multi-phase process:
+Generates creative editing prompts in 繁體中文 through a two-phase process:
 
-1. **Action Extraction**: Extracts subject-free action descriptions from `desc.yaml` (e.g., "bear standing on hind legs" → "以後腿站立"), removing original subject names to prevent identity leakage in later phases.
+#### Phase 1: Edit Plan (`generate_edit_plan`)
 
-2. **Edit Planning**: Proposes a creative replacement concept for each target and the background. Replacements must be shape/posture/size-compatible with the original mask (e.g., upright bear → gorilla, not elephant). Each target receives a distinct replacement.
+1. **Per-Target Action Extraction**: Extracts subject-free action descriptions from each target's `desc.yaml` entry (e.g., "bear standing on hind legs" → "以後腿站立"). Removes original subject names to prevent identity leakage. Note: overall scene description is **not** used for action extraction — it contains original character names and environment details that would leak into downstream prompts.
 
-3. **Per-Target Prompts [B][C]...**: Generates detailed Chinese descriptions (120–200 characters) for each replacement character, covering appearance, mandatory action/pose (matching original mask trajectory), and brief interaction context with named co-characters.
+2. **Group-Based Concept Generation**: Reads `sam3_prompt` from `config.yaml` to group segments by original category (e.g., `goose: [goose_1, goose_2, goose_3, goose_4]`, `dog: [dog_1]`). For each group:
+   - **Body Profile Extraction** (`_extract_body_profile`): Asks the model to describe the physical silhouette constraints (body shape, limb structure, size, locomotion) so replacements fit the original mask.
+   - **Homogeneous groups** (all members share identical descriptions, e.g., 4 geese): Generate one shared replacement concept (`_generate_group_concept`), then produce visual variations (`_generate_variations`) — adjective-only descriptors combined with the base concept to guarantee same species (e.g., "純白色的天鵝", "黑色的天鵝").
+   - **Diverse groups** (members have different descriptions, e.g., 2 different people): Generate independent concepts per member (`_generate_single_edit_concept`), using `already_decided` to force diversity.
+   - **Single-member groups**: Generate one concept via `_generate_group_concept` with body profile constraints.
 
-4. **Scene Overview [A]**: Synthesized from character names + actions (not full [B][C] text) to produce a concise overview (30–60 characters) describing who is doing what and where, without repeating appearance details.
+3. **Background Concept**: Proposes a creative replacement environment based on the foreground character concepts.
 
-5. **Background Prompt [D]**: Environment-only description for the replacement background setting.
+#### Phase 2: Detailed Prompt Generation
 
-Key design decisions:
+4. **Per-Target Prompts [B][C]...** (`generate_target_prompt`): Generates detailed Chinese descriptions (120–200 characters) for each replacement character, covering appearance, mandatory action/pose, and brief interaction context. Receives other characters' names and their clean per-target actions (not overall description) for cross-reference.
+
+5. **Scene Overview [A]** (`generate_scene_overview`): Synthesized from NEW character names + clean per-target actions to produce a concise overview (30–60 characters). Does not receive the overall English description — all inputs are exclusively from the new edited scene.
+
+6. **Background Prompt [D]** (`generate_background_prompt`): Environment-only description for the replacement background setting.
+
+#### Key Design Decisions
+
 - **All phases use text-only inference** (no images). The 7B VLM's visual signal overwhelms text instructions, causing it to describe original subjects regardless of text constraints.
 - **Action preservation**: Mask trajectories are fixed — replacement characters must perform the exact same actions as originals. Only appearance changes.
-- **Subject name stripping**: Original English descriptions are preprocessed to remove identity nouns (bear, man, person, etc.) before being passed to prompt generation, preventing the model from fixating on original subjects.
-- **Cross-character consistency**: Each target prompt receives the names of other replacement characters to prevent fabrication of nonexistent characters in interaction descriptions.
+- **No overall action extraction**: The overall scene description (from `desc.yaml`) is never fed to prompt generation functions. It contains original character names (e.g., "dog", "goose") and environment details (e.g., "grassy field") that contaminate outputs. Instead, interaction context is constructed from clean per-target actions + new character names.
+- **Body-shape-aware concept generation**: Uses `sam3_prompt` from `config.yaml` to extract body profiles, preventing incompatible replacements (e.g., goose → elephant). No hardcoded mapping rules — the model reasons about physical constraints naturally.
+- **Cross-character consistency**: Each target prompt receives the names and actions of other replacement characters to prevent fabrication of nonexistent characters.
 
 Output format (`prompt.yaml`):
 - `overall`: concatenated multi-section Chinese prompt using tags `[A][B][C]...[D]`
